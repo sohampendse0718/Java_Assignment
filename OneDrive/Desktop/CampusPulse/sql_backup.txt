@@ -1,0 +1,164 @@
+-- 0. Wipe everything clean first (tables, triggers, functions, and storage policies)
+drop trigger if exists on_auth_user_created on auth.users;
+drop function if exists public.handle_new_user() cascade;
+drop function if exists public.handle_updated_at() cascade;
+drop table if exists public.issue_status_history cascade;
+drop table if exists public.comments cascade;
+drop table if exists public.issues cascade;
+drop table if exists public.profiles cascade;
+
+-- Clear previous storage policies (Safely, without triggering delete protections)
+drop policy if exists "Images are publicly accessible." on storage.objects;
+drop policy if exists "Anyone can upload images." on storage.objects;
+
+-- 1. Enable extensions
+create extension if not exists "uuid-ossp";
+
+-- 2. Create Profiles Table (Linked to Supabase Auth Users)
+create table public.profiles (
+  id uuid references auth.users on delete cascade primary key,
+  full_name text,
+  role text check (role in ('student', 'ground_staff', 'block_incharge', 'faculty_coordinator', 'hod')) default 'student',
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+-- 3. Create Issues Table (Including assigned_to)
+create table public.issues (
+  id uuid default uuid_generate_v4() primary key,
+  title text not null,
+  description text not null,
+  category text,
+  location_block text,
+  escalation_level integer default 1,
+  latitude numeric,
+  longitude numeric,
+  address text,
+  before_image_url text,
+  after_image_url text,
+  status text default 'open' check (status in ('open', 'in_progress', 'resolved')),
+  reported_by uuid references public.profiles(id) on delete cascade not null,
+  assigned_to uuid references public.profiles(id) on delete set null,
+  upvotes integer default 0,
+  is_urgent boolean default false,
+  deadline timestamp with time zone,
+  resolved_at timestamp with time zone,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null,
+  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+-- 4. Create Comments Table
+create table public.comments (
+  id uuid default uuid_generate_v4() primary key,
+  issue_id uuid references public.issues(id) on delete cascade not null,
+  user_id uuid references public.profiles(id) on delete cascade not null,
+  text text not null,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+-- 5. Create Issue Status History Table (Audit Log)
+create table public.issue_status_history (
+  id uuid default uuid_generate_v4() primary key,
+  issue_id uuid references public.issues(id) on delete cascade not null,
+  changed_by uuid references public.profiles(id) on delete set null,
+  old_status text,
+  new_status text,
+  old_escalation_level integer,
+  new_escalation_level integer,
+  created_at timestamp with time zone default timezone('utc'::text, now()) not null
+);
+
+-- 6. Triggers to automatically update "updated_at" timestamps
+create or replace function public.handle_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+create trigger handle_updated_at_profiles
+  before update on public.profiles
+  for each row execute function public.handle_updated_at();
+
+create trigger handle_updated_at_issues
+  before update on public.issues
+  for each row execute function public.handle_updated_at();
+
+-- 7. Trigger to create user profile when they sign up (FAIL-SAFE)
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+declare
+  v_role text;
+begin
+  -- Extract the role if passed during signup, default to 'student'
+  v_role := coalesce(new.raw_user_meta_data->>'role', 'student');
+  
+  -- If role is completely invalid somehow, fallback to 'student' to avoid failing constraint
+  if v_role not in ('student', 'ground_staff', 'block_incharge', 'faculty_coordinator', 'hod') then
+    v_role := 'student';
+  end if;
+
+  insert into public.profiles (id, full_name, role)
+  values (
+    new.id, 
+    coalesce(new.raw_user_meta_data->>'full_name', 'New User'),
+    v_role
+  );
+  return new;
+exception
+  when others then
+    -- Silently catch any errors so Supabase Auth doesn't throw a JSON panic
+    return new;
+end;
+$$;
+
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute function public.handle_new_user();
+
+-- 8. Enable Row Level Security (RLS)
+alter table public.profiles enable row level security;
+alter table public.issues enable row level security;
+alter table public.comments enable row level security;
+alter table public.issue_status_history enable row level security;
+
+-- 9. Create Policies (Permissive for development so you don't face API blocks)
+-- Profiles
+create policy "Public profiles are viewable by everyone." on public.profiles for select using (true);
+create policy "Users can insert their own profile." on public.profiles for insert with check (auth.uid() = id);
+create policy "Users can update own profile." on public.profiles for update using (auth.uid() = id);
+
+-- Issues
+create policy "Anyone can view issues" on public.issues for select using (true);
+create policy "Authenticated users can insert their own issues" on public.issues for insert to authenticated with check (auth.uid() = reported_by);
+create policy "Authenticated users can update issues" on public.issues for update to authenticated using (true);
+create policy "Users can delete their own issues" on public.issues for delete to authenticated using (auth.uid() = reported_by);
+
+-- Comments
+create policy "Anyone can view comments" on public.comments for select using (true);
+create policy "Authenticated users can insert comments" on public.comments for insert to authenticated with check (auth.uid() = user_id);
+
+-- Issue Status History
+create policy "Anyone can view status history" on public.issue_status_history for select using (true);
+create policy "Authenticated users can insert status history" on public.issue_status_history for insert to authenticated with check (auth.uid() = changed_by);
+
+-- 10. Storage Setup for Image Uploads
+insert into storage.buckets (id, name, public) values ('issue-images', 'issue-images', true) on conflict do nothing;
+
+create policy "Images are publicly accessible." on storage.objects for select using (bucket_id = 'issue-images');
+create policy "Anyone can upload images." on storage.objects for insert with check (bucket_id = 'issue-images');
+
+insert into public.profiles (id, full_name, role)
+select 
+  id, 
+  coalesce(raw_user_meta_data->>'full_name', 'System User'), 
+  coalesce(raw_user_meta_data->>'role', 'student')
+from auth.users
+on conflict (id) do nothing;
+
